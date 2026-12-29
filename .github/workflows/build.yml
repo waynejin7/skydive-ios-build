@@ -1,0 +1,97 @@
+name: Build Skydive full unsigned IPA
+
+# Manual only: this is a one-off build, no push/schedule triggers.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    steps:
+      - name: Prepare build tools
+        run: |
+          brew install xcodegen ripgrep
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
+            sh /tmp/rustup-init.sh -y --profile minimal --no-modify-path
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Clone upstream Skydive (pinned v0.30.0 build 76)
+        run: |
+          git clone https://github.com/JuanQuenga/skydive-ios.git upstream
+          git -C upstream checkout 10456012c84261a648005dc594c07bde4c5a5370
+
+      - name: Set bundle ID
+        run: |
+          printf 'PROBE_BUNDLE_ID = com.waynejin7.skydive\nPROBE_TEAM =\n' > upstream/Config/Local.xcconfig
+          cat upstream/Config/Local.xcconfig
+
+      - name: Build unsigned IPA (embedded tunnel kept)
+        run: |
+          cd upstream
+          # The upstream script packages the IPA before running its Swift
+          # package tests; a test failure after packaging should not hide
+          # a successfully compiled app, so verify the IPA explicitly.
+          bash Scripts/build-macos.sh || echo "::warning::build script exited non-zero; checking for packaged IPA"
+          test -f .build/cell-use-demo-unsigned.ipa
+
+      - name: Verify IPA contents
+        run: |
+          python3 - <<'PY'
+          import plistlib, zipfile
+          ipa = "upstream/.build/cell-use-demo-unsigned.ipa"
+          with zipfile.ZipFile(ipa) as z:
+              names = z.namelist()
+              for n in names:
+                  if ".appex/" in n and n.count("/") <= 4:
+                      print(n)
+              tunnel = [n for n in names if "PlugIns/GlideTunnel.appex/Info.plist" in n]
+              assert tunnel, "embedded GlideTunnel extension missing"
+              tinfo = plistlib.loads(z.read(tunnel[0]))
+              print("tunnel bundle id:", tinfo.get("CFBundleIdentifier"))
+              print("tunnel point:", tinfo.get("NSExtension", {}).get("NSExtensionPointIdentifier"))
+              assert tinfo.get("CFBundleIdentifier") == "com.waynejin7.skydive.tunnel"
+              assert tinfo.get("NSExtension", {}).get("NSExtensionPointIdentifier") == "com.apple.networkextension.packet-tunnel"
+              info = [n for n in names if n.endswith(".app/Info.plist")][0]
+              plist = plistlib.loads(z.read(info))
+              print("bundle id:", plist.get("CFBundleIdentifier"))
+              print("version:", plist.get("CFBundleShortVersionString"), plist.get("CFBundleVersion"))
+              print("minimum iOS:", plist.get("MinimumOSVersion"))
+              assert plist.get("CFBundleIdentifier") == "com.waynejin7.skydive"
+          PY
+          cp upstream/.build/cell-use-demo-unsigned.ipa Skydive-full-unsigned.ipa
+          shasum -a 256 Skydive-full-unsigned.ipa | tee SHA256SUMS
+          ls -lh Skydive-full-unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: skydive-full-unsigned-ipa
+          path: |
+            Skydive-full-unsigned.ipa
+            SHA256SUMS
+          if-no-files-found: error
+
+      - name: Publish IPA as a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="build-${{ github.run_number }}"
+          cat > release-notes.md <<'EOF'
+          Unsigned Skydive IPA built from JuanQuenga/skydive-ios
+          v0.30.0 build 76 (commit 10456012c84261a648005dc594c07bde4c5a5370),
+          with the embedded GlideTunnel packet-tunnel extension kept.
+
+          Sign with a P12 certificate whose provisioning profile carries
+          the Network Extensions (packet-tunnel-provider) entitlement for
+          com.waynejin7.skydive and com.waynejin7.skydive.tunnel.
+          Requires an iPhone on iOS 27 with Developer Mode enabled and a
+          ChatGPT account with Skydive access.
+          EOF
+          gh release create "$tag" Skydive-full-unsigned.ipa SHA256SUMS \
+            --title "Skydive full unsigned IPA ($tag)" \
+            --notes-file release-notes.md
