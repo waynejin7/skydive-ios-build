@@ -1,0 +1,63 @@
+# Codemagic one-off build: Skydive iOS full unsigned IPA (embedded tunnel kept)
+# No `triggering:` section on purpose: manual start only, never auto-build.
+workflows:
+  skydive-full-unsigned:
+    name: Skydive full unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+    scripts:
+      - name: Show versions
+        script: |
+          date -u +"BUILD_SCRIPT_START_UTC=%Y-%m-%dT%H:%M:%SZ"
+          xcodebuild -version
+          sw_vers
+      - name: Prepare build tools
+        script: |
+          brew install xcodegen ripgrep
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
+            sh /tmp/rustup-init.sh -y --profile minimal --no-modify-path
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup --version
+      - name: Clone upstream Skydive (pinned v0.30.0 build 76)
+        script: |
+          git clone https://github.com/JuanQuenga/skydive-ios.git upstream
+          git -C upstream checkout 10456012c84261a648005dc594c07bde4c5a5370
+          printf 'PROBE_BUNDLE_ID = com.waynejin7.skydive\nPROBE_TEAM =\n' > upstream/Config/Local.xcconfig
+          cat upstream/Config/Local.xcconfig
+      - name: Build unsigned IPA (embedded tunnel kept)
+        script: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cd upstream
+          bash Scripts/build-macos.sh || echo "build script exited non-zero; checking for packaged IPA"
+          test -f .build/cell-use-demo-unsigned.ipa
+      - name: Verify IPA contents
+        script: |
+          python3 - <<'PY'
+          import plistlib, zipfile
+          ipa = "upstream/.build/cell-use-demo-unsigned.ipa"
+          with zipfile.ZipFile(ipa) as z:
+              names = z.namelist()
+              tunnel = [n for n in names if "PlugIns/GlideTunnel.appex/Info.plist" in n]
+              assert tunnel, "embedded GlideTunnel extension missing"
+              tinfo = plistlib.loads(z.read(tunnel[0]))
+              print("tunnel bundle id:", tinfo.get("CFBundleIdentifier"))
+              print("tunnel point:", tinfo.get("NSExtension", {}).get("NSExtensionPointIdentifier"))
+              assert tinfo.get("CFBundleIdentifier") == "com.waynejin7.skydive.tunnel"
+              info = [n for n in names if n.endswith(".app/Info.plist")][0]
+              plist = plistlib.loads(z.read(info))
+              print("bundle id:", plist.get("CFBundleIdentifier"))
+              print("version:", plist.get("CFBundleShortVersionString"), plist.get("CFBundleVersion"))
+              print("minimum iOS:", plist.get("MinimumOSVersion"))
+              assert plist.get("CFBundleIdentifier") == "com.waynejin7.skydive"
+          PY
+          cp upstream/.build/cell-use-demo-unsigned.ipa Skydive-full-unsigned.ipa
+          shasum -a 256 Skydive-full-unsigned.ipa | tee SHA256SUMS
+          ls -lh Skydive-full-unsigned.ipa
+          date -u +"BUILD_SCRIPT_END_UTC=%Y-%m-%dT%H:%M:%SZ"
+    artifacts:
+      - Skydive-full-unsigned.ipa
+      - SHA256SUMS
